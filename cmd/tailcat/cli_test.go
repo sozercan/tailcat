@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -738,5 +740,41 @@ func TestTargetDialer(t *testing.T) {
 		if gotLocal := d.Resolver == localhostdns.Resolver; gotLocal != tt.wantLocal {
 			t.Errorf("targetDialer(%q) uses localhostdns.Resolver = %v; want %v", tt.target, gotLocal, tt.wantLocal)
 		}
+	}
+}
+
+// TestDERPMapCachePutAtomic checks that storing a DERP map replaces the
+// file rather than rewriting it in place. Put can run in the background
+// while the process exits, and must not leave a truncated map behind.
+func TestDERPMapCachePutAtomic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("can't replace an open file on Windows")
+	}
+	for _, kv := range cacheEnv(t) {
+		k, v, _ := strings.Cut(kv, "=")
+		t.Setenv(k, v)
+	}
+	const url = "https://example.com/derpmap.json"
+	var c derpMapCache
+	if err := c.Put(url, []byte("old"), "etag1"); err != nil {
+		t.Fatal(err)
+	}
+	dataPath, _, err := c.paths(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := c.Put(url, []byte("new"), "etag2"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(f); string(got) != "old" {
+		t.Errorf("old file now has %q, %v; want it untouched", got, err)
+	}
+	if data, etag, _, ok := c.Get(url); string(data) != "new" || etag != "etag2" || !ok {
+		t.Errorf("Get = %q, %q, %v; want the new map", data, etag, ok)
 	}
 }

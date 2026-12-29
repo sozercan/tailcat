@@ -42,6 +42,7 @@ import (
 	"go4.org/mem"
 	xmaps "golang.org/x/exp/maps"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"tailscale.com/atomicfile"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/envknob"
 	"tailscale.com/net/socks5"
@@ -903,8 +904,10 @@ func (c derpMapCache) Put(url string, data []byte, etag string) error {
 		return err
 	}
 	// Rewriting the same contents still bumps the mtime, restarting
-	// the freshness window after a 304 revalidation.
-	if err := os.WriteFile(dataPath, data, 0644); err != nil {
+	// the freshness window after a 304 revalidation. The write is
+	// atomic because Put can run in the background as we exit, and a
+	// truncated map would lose us the old one too.
+	if err := atomicfile.WriteFile(dataPath, data, 0644); err != nil {
 		return err
 	}
 	if etag == "" {
