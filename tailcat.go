@@ -403,8 +403,9 @@ type locoBackend struct {
 	dormant      map[key.NodePublic]dormantClient // for the server; idle clients set aside by sweepIdleClients
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
 	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
-	nm           *netmap.NetworkMap
-	eps          []netip.AddrPort // our current local UDP endpoints, sorted
+	selfNode     tailcfg.NodeView                 // our own node; set by Start
+	serverNode   tailcfg.NodeView                 // for a client; the server's node, set by Start
+	eps          []netip.AddrPort                 // our current local UDP endpoints, sorted
 	closeOnce    sync.Once
 
 	// clientInstance is, for the server, the meow instance ID last seen
@@ -1647,22 +1648,20 @@ func (b *locoBackend) peerByIP(dst netip.Addr) (_ key.NodePublic, ok bool) {
 }
 
 // peerForIP is the [wgengine.Engine.SetPeerForIPFunc] callback,
-// mapping a tailcat IPv6 address to its node in the network map. The
+// mapping a tailcat IPv6 address to its node, ours or a peer's. The
 // engine uses it to find the peer for [wgengine.Engine.Ping].
 func (b *locoBackend) peerForIP(ip netip.Addr) (_ wgengine.PeerForIP, ok bool) {
 	var zero wgengine.PeerForIP
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.nm == nil {
-		return zero, false
+	if nodeHasAddr(b.selfNode, ip) {
+		return wgengine.PeerForIP{Node: b.selfNode, IsSelf: true}, true
 	}
-	if nodeHasAddr(b.nm.SelfNode, ip) {
-		return wgengine.PeerForIP{Node: b.nm.SelfNode, IsSelf: true}, true
+	if nodeHasAddr(b.serverNode, ip) {
+		return wgengine.PeerForIP{Node: b.serverNode}, true
 	}
-	for _, p := range b.nm.Peers {
-		if nodeHasAddr(p, ip) {
-			return wgengine.PeerForIP{Node: p}, true
-		}
+	if c, ok := b.clients[b.clientByAddr[ip]]; ok {
+		return wgengine.PeerForIP{Node: c.node.View()}, true
 	}
 	return zero, false
 }
@@ -1694,8 +1693,8 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	}
 }
 
-// advertiseEndpoints sends our current UDP endpoints to peer only, or
-// to every known peer if only is zero, in a disco CallMeMaybe message
+// advertiseEndpoints sends our current UDP endpoints to the client only,
+// or to every known peer if only is zero, in a disco CallMeMaybe message
 // over DERP, the same message the control plane flow uses in regular
 // Tailscale. The peer's magicsock reacts by disco-pinging those
 // endpoints, which both teaches it a direct path to us and teaches us
@@ -1714,8 +1713,14 @@ func (b *locoBackend) advertiseEndpoints(only key.NodePublic) {
 	b.mu.Lock()
 	eps := slices.Clone(b.eps)
 	var peers []tailcfg.NodeView
-	if b.nm != nil {
-		peers = b.nm.Peers
+	if b.serverNode.Valid() {
+		peers = append(peers, b.serverNode)
+	} else if only.IsZero() {
+		for _, c := range b.clients {
+			peers = append(peers, c.node.View())
+		}
+	} else if c, ok := b.clients[only]; ok {
+		peers = append(peers, c.node.View())
 	}
 	b.mu.Unlock()
 	if len(eps) == 0 || len(peers) == 0 {
@@ -1726,9 +1731,6 @@ func (b *locoBackend) advertiseEndpoints(only key.NodePublic) {
 	mc := b.sys.MagicSock.Get()
 	regionID := b.derpRegionID()
 	for _, p := range peers {
-		if !only.IsZero() && p.Key() != only {
-			continue
-		}
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
 		// processes it natively.
@@ -1823,10 +1825,18 @@ func (lb *locoBackend) Start() error {
 		}).View())
 	}
 	lb.mu.Lock()
-	lb.nm = nm
+	lb.selfNode = nm.SelfNode
+	if len(nm.Peers) > 0 {
+		lb.serverNode = nm.Peers[0]
+	}
+	// A client's meow can arrive as soon as SetDERPMap is called above,
+	// so keep any client that onMeow has already given to magicsock.
+	for _, c := range lb.clients {
+		nm.Peers = append(nm.Peers, c.node.View())
+	}
+	mc.SetNetworkMap(nm.SelfNode, nm.Peers)
 	lb.mu.Unlock()
 
-	mc.SetNetworkMap(nm.SelfNode, nm.Peers)
 	e.SetSelfNode(nm.SelfNode)
 	lb.sys.Netstack.Get().UpdateNetstackIPs(nm)
 	lb.logf("NetworkMap: %v", logger.AsJSON(nm))
@@ -1926,7 +1936,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 	mak.Set(&b.clientInstance, src, inst)
 	mak.Set(&b.clientByAddr, tcAddrForKey(src), src)
 	delete(b.dormant, src) // in case it restarted while set aside
-	b.setNetworkMapLocked()
+	b.sys.MagicSock.Get().UpsertPeer(b.clients[src].node.View())
 
 	// No engine reconfig needed: the WireGuard device learns about the
 	// new peer lazily via the config source installed with
@@ -1939,41 +1949,9 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 	return true
 }
 
-// setNetworkMapLocked rebuilds the server's network map from
-// b.clients and pushes it to magicsock and netstack. b.mu must be
-// held.
-func (b *locoBackend) setNetworkMapLocked() {
-	derpRegion := b.derpRegionID()
-	nm := &netmap.NetworkMap{
-		NodeKey: b.pub,
-		SelfNode: (&tailcfg.Node{
-			ID:         1,
-			StableID:   "1",
-			Name:       "server.tailcat.",
-			User:       100,
-			Key:        b.pub,
-			DiscoKey:   b.discoPublic(),
-			Addresses:  []netip.Prefix{b.addrPrefix},
-			AllowedIPs: []netip.Prefix{b.addrPrefix, allIPv6},
-			HomeDERP:   derpRegion,
-		}).View(),
-	}
-	for _, c := range b.clients {
-		nm.Peers = append(nm.Peers, c.node.View())
-	}
-	slices.SortFunc(nm.Peers, func(a, b tailcfg.NodeView) int {
-		return cmp.Compare(a.ID(), b.ID())
-	})
-	b.nm = nm
-
-	b.sys.MagicSock.Get().SetNetworkMap(nm.SelfNode, nm.Peers)
-	b.sys.Netstack.Get().UpdateNetstackIPs(nm)
-}
-
-// removeClientLocked forgets the connected client k, if any, dropping
-// it from the network map so magicsock and netstack no longer know
-// it. It reports whether k was connected, counting a client set aside
-// by sweepIdleClients. b.mu must be held.
+// removeClientLocked forgets the connected client k, if any. It reports
+// whether k was connected, counting a client set aside by
+// sweepIdleClients. b.mu must be held.
 func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 	if _, ok := b.dormant[k]; ok {
 		delete(b.dormant, k)
@@ -1982,11 +1960,17 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 	if _, ok := b.clients[k]; !ok {
 		return false
 	}
+	b.dropPeerLocked(k)
+	return true
+}
+
+// dropPeerLocked removes k, which must be in b.clients, from the maps of
+// connected clients and from magicsock. b.mu must be held.
+func (b *locoBackend) dropPeerLocked(k key.NodePublic) {
+	b.sys.MagicSock.Get().RemovePeer(b.clients[k].node.ID)
 	delete(b.clients, k)
 	delete(b.clientInstance, k)
 	delete(b.clientByAddr, tcAddrForKey(k))
-	b.setNetworkMapLocked()
-	return true
 }
 
 // resetClientPathLocked makes magicsock stop trusting the direct UDP
@@ -2015,7 +1999,7 @@ func (b *locoBackend) resetClientPathLocked(k key.NodePublic) {
 
 // serverClient is a server's record of a connected client.
 type serverClient struct {
-	node     *tailcfg.Node // its entry in the server's network map
+	node     *tailcfg.Node // its peer entry in magicsock; not modified once set
 	lastBusy time.Time     // when it was added or last seen with a netstack connection
 }
 
@@ -2039,13 +2023,13 @@ func (b *locoBackend) sweepIdleClientsLoop() {
 // any state), moving it from b.clients to b.dormant.
 //
 // Without this, the server would keep every client it ever added,
-// each with a network map entry and magicsock state, and "tailcat ssh"
-// uses a new key for every run. But the server can't tell a client
-// that's gone from one that's only quiet, and a client meows just
-// once, when it first dials. So instead of forgetting an idle client,
-// the server keeps only its keys, and onDERPRecv takes it back when it
-// sends again. A client quiet for that long has no trusted direct path
-// left, so its first packets come over DERP.
+// each with its magicsock state, and "tailcat ssh" uses a new key for
+// every run. But the server can't tell a client that's gone from one
+// that's only quiet, and a client meows just once, when it first dials.
+// So instead of forgetting an idle client, the server keeps only its
+// keys, and onDERPRecv takes it back when it sends again. A client quiet
+// for that long has no trusted direct path left, so its first packets
+// come over DERP.
 func (b *locoBackend) sweepIdleClients(now time.Time) {
 	busy := set.Set[netip.Addr]{}
 	for _, ep := range tcpipStackOf(b.ns).RegisteredEndpoints() {
@@ -2064,8 +2048,7 @@ func (b *locoBackend) sweepIdleClients(now time.Time) {
 	defer b.mu.Unlock()
 	n := 0
 	for k, c := range b.clients {
-		addr := tcAddrForKey(k)
-		if busy.Contains(addr) {
+		if busy.Contains(tcAddrForKey(k)) {
 			c.lastBusy = now
 			continue
 		}
@@ -2073,14 +2056,11 @@ func (b *locoBackend) sweepIdleClients(now time.Time) {
 			continue
 		}
 		mak.Set(&b.dormant, k, dormantClient{disco: c.node.DiscoKey, inst: b.clientInstance[k]})
-		delete(b.clients, k)
-		delete(b.clientByAddr, addr)
-		delete(b.clientInstance, k)
+		b.dropPeerLocked(k)
 		n++
 	}
 	if n > 0 {
 		b.logf("set aside %d idle clients", n)
-		b.setNetworkMapLocked()
 	}
 }
 
@@ -2610,12 +2590,8 @@ func (c *Client) DiscoPing(ctx context.Context) (*ipnstate.PingResult, error) {
 		return nil, err
 	}
 	c.lb.mu.Lock()
-	nm := c.lb.nm
+	peer := c.lb.serverNode
 	c.lb.mu.Unlock()
-	if nm == nil || len(nm.Peers) == 0 {
-		return nil, errors.New("client network map has no server peer")
-	}
-	peer := nm.Peers[0]
 	if peer.Addresses().Len() > 0 {
 		// Disco pings by themselves ride DERP and never trigger the
 		// call-me-maybe endpoint exchange that tunnel traffic does

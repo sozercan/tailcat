@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2279,6 +2280,333 @@ func testIdleClientsSetAside(t *testing.T) {
 	if _, err := io.WriteString(held, "still here\n"); err != nil {
 		t.Errorf("writing to the busy client's connection: %v", err)
 	}
+}
+
+// magicsockRebuilds counts the times magicsock logs that it took a full
+// network map with changed peers, walking all of them.
+type magicsockRebuilds struct{ n atomic.Int64 }
+
+// wrap returns logf with the count kept in r.
+func (r *magicsockRebuilds) wrap(logf logger.Logf) logger.Logf {
+	return func(format string, args ...any) {
+		if strings.Contains(format, "magicsock: got updated network map") {
+			r.n.Add(1)
+		}
+		logf(format, args...)
+	}
+}
+
+// checkPeersForTest checks that s's indexes of its connected clients and
+// magicsock's peers all agree with s.lb.clients. No client may be coming
+// or going meanwhile.
+func (r *magicsockRebuilds) checkPeersForTest(t *testing.T, s *Server) {
+	t.Helper()
+	s.lb.mu.Lock()
+	var peers []tailcfg.NodeView
+	for k, c := range s.lb.clients {
+		peers = append(peers, c.node.View())
+		if got := s.lb.clientByAddr[tcAddrForKey(k)]; got != k {
+			t.Errorf("clientByAddr for %v = %v", k.ShortString(), got.ShortString())
+		}
+		if _, ok := s.lb.clientInstance[k]; !ok {
+			t.Errorf("client %v has no instance ID", k.ShortString())
+		}
+		if _, ok := s.lb.dormant[k]; ok {
+			t.Errorf("client %v is both connected and dormant", k.ShortString())
+		}
+	}
+	if a, i := len(s.lb.clientByAddr), len(s.lb.clientInstance); a != len(peers) || i != len(peers) {
+		t.Errorf("%d clients, but %d addresses and %d instance IDs", len(peers), a, i)
+	}
+	self := s.lb.selfNode
+	s.lb.mu.Unlock()
+
+	// Magicsock ignores a full network map that equals, in every field of
+	// every peer, what it has.
+	before := r.n.Load()
+	s.lb.sys.MagicSock.Get().SetNetworkMap(self, peers)
+	if r.n.Load() != before {
+		t.Errorf("magicsock's peers differed from the server's %d clients", len(peers))
+	}
+
+	// Status lists magicsock's endpoints, which it keeps apart from its peers.
+	st := s.Status()
+	if len(st.Peer) != len(peers) {
+		t.Errorf("Status has %d peers; want %d", len(st.Peer), len(peers))
+	}
+	for _, p := range peers {
+		if ps := st.Peer[p.Key()]; ps == nil || !ps.InMagicSock {
+			t.Errorf("Status lacks client %v", p.Key().ShortString())
+		}
+		if got, ok := s.lb.peerForIP(p.Addresses().At(0).Addr()); !ok || got.Node != p || got.IsSelf {
+			t.Errorf("peerForIP for client %v = %v, %v", p.Key().ShortString(), got, ok)
+		}
+	}
+}
+
+// TestClientsMatchFullRebuild checks that a server that gives magicsock
+// only the client that changed ends up, after a random sequence of clients
+// coming, going, restarting, and going idle, in the same state as one that
+// gives it the whole network map. It also checks that the server doesn't
+// give it the whole map, which made each new client cost time in
+// proportion to all the known ones.
+func TestClientsMatchFullRebuild(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(4) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { testClientsMatchFullRebuild(t, seed) })
+		})
+	}
+}
+
+func testClientsMatchFullRebuild(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var rebuilds magicsockRebuilds
+	s.Logf = rebuilds.wrap(logger.Discard)
+	var mu sync.Mutex
+	sent := map[key.NodePublic]int{} // CallMeMaybes sent, by peer
+	s.testHookCallMeMaybe = func(peer key.NodePublic) {
+		mu.Lock()
+		defer mu.Unlock()
+		sent[peer]++
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	time.Sleep(time.Minute) // let its endpoints settle
+	synctest.Wait()
+	startRebuilds := rebuilds.n.Load()
+
+	// The clients have keys, but no Client behind them. This is what the
+	// server should have of each.
+	type client struct {
+		connected, dormant bool
+		id                 tailcfg.NodeID
+		disco              key.DiscoPublic
+		inst               byte
+		added              time.Time
+	}
+	clients := map[key.NodePublic]*client{}
+	var keys []key.NodePublic
+	for range 40 {
+		k := key.NewNode().Public()
+		keys = append(keys, k)
+		clients[k] = &client{}
+	}
+	lastID := tailcfg.NodeID(1)
+	admitted := func(c *client) {
+		lastID++
+		c.connected, c.dormant = true, false
+		c.id = lastID
+		c.added = time.Now()
+	}
+	meow := func(k key.NodePublic, disco key.DiscoPublic, inst byte) {
+		if !s.lb.onMeow(k, disco, meowInstanceID{inst}) {
+			t.Fatal("onMeow rejected a client")
+		}
+		c := clients[k]
+		c.inst = inst
+		if !c.connected {
+			c.disco = disco
+			admitted(c)
+		}
+	}
+
+	for step := range 400 {
+		time.Sleep(time.Millisecond)
+		k := keys[rng.IntN(len(keys))]
+		c := clients[k]
+		var what string
+		switch n := rng.IntN(20); {
+		case n < 8:
+			what = "meow"
+			disco := c.disco
+			if disco.IsZero() {
+				disco = key.NewDisco().Public()
+			}
+			meow(k, disco, c.inst)
+		case n < 11:
+			what = "restart"
+			disco := c.disco
+			if disco.IsZero() {
+				disco = key.NewDisco().Public()
+			}
+			meow(k, disco, c.inst+1)
+		case n < 13:
+			// Only a client that isn't connected gets its new disco key.
+			what = "meow with a new disco key"
+			meow(k, key.NewDisco().Public(), c.inst)
+		case n < 16:
+			what = "DisconnectClient"
+			if got, want := s.DisconnectClient(k), c.connected || c.dormant; got != want {
+				t.Fatalf("step %d: DisconnectClient = %v; want %v", step, got, want)
+			}
+			c.connected, c.dormant = false, false
+		case n < 19:
+			what = "packet"
+			if got := s.lb.onDERPRecv(1, k, []byte("not a meow")); got != c.dormant {
+				t.Fatalf("step %d: onDERPRecv = %v; want %v", step, got, c.dormant)
+			}
+			synctest.Wait() // it takes a dormant client back in a goroutine
+			if c.dormant {
+				admitted(c)
+			}
+		default:
+			// Set aside all clients added a random time ago or earlier.
+			what = "sweep"
+			cutoff := time.Now().Add(-time.Duration(rng.IntN(100)) * time.Millisecond)
+			s.lb.sweepIdleClients(cutoff.Add(clientIdleTimeout))
+			for _, c := range clients {
+				if c.connected && !c.added.After(cutoff) {
+					c.connected, c.dormant = false, true
+				}
+			}
+		}
+
+		for k, c := range clients {
+			connected, dormant := s.clientStatesForTest(k)
+			if connected != c.connected || dormant != c.dormant {
+				t.Fatalf("step %d, %s: client is connected=%v, dormant=%v; want %v, %v", step, what, connected, dormant, c.connected, c.dormant)
+			}
+			p, ok := s.lb.peerForIP(tcAddrForKey(k))
+			if ok != c.connected {
+				t.Fatalf("step %d, %s: peerForIP reports %v; want %v", step, what, ok, c.connected)
+			}
+			if ok && (p.Node.ID() != c.id || p.Node.Key() != k || p.Node.DiscoKey() != c.disco) {
+				t.Fatalf("step %d, %s: peerForIP = %v; want ID %v, key %v, disco %v", step, what, p.Node, c.id, k, c.disco)
+			}
+			if _, ok := s.lb.peerConfig(k); ok != c.connected {
+				t.Fatalf("step %d, %s: peerConfig reports %v; want %v", step, what, ok, c.connected)
+			}
+		}
+		rebuilds.checkPeersForTest(t, s)
+		if t.Failed() {
+			t.Fatalf("failed at step %d, %s", step, what)
+		}
+	}
+	if got := rebuilds.n.Load() - startRebuilds; got != 0 {
+		t.Errorf("magicsock took %d full network maps; want 0", got)
+	}
+
+	// An endpoint change is still announced to every connected client,
+	// and to no other.
+	synctest.Wait()
+	mu.Lock()
+	clear(sent)
+	mu.Unlock()
+	s.lb.advertiseEndpoints(key.NodePublic{})
+	want := map[key.NodePublic]int{}
+	for k, c := range clients {
+		if c.connected {
+			want[k] = 1
+		}
+	}
+	mu.Lock()
+	if !maps.Equal(sent, want) {
+		t.Errorf("endpoints sent to %v; want %v", sent, want)
+	}
+	mu.Unlock()
+
+	// Compare magicsock's endpoints and indexes, as its debug page prints
+	// them, with those it makes from scratch for the same peers.
+	mc := s.lb.sys.MagicSock.Get()
+	debugPage := func() string {
+		rec := httptest.NewRecorder()
+		mc.ServeHTTPDebug(rec, httptest.NewRequest("GET", "/", nil))
+		_, page, ok := strings.Cut(rec.Body.String(), "<h2 id=ipport>")
+		if !ok {
+			t.Fatalf("no endpoints in magicsock's debug page: %s", rec.Body)
+		}
+		return page
+	}
+	got := debugPage()
+	var peers []tailcfg.NodeView
+	for _, c := range s.lb.clients {
+		peers = append(peers, c.node.View())
+	}
+	mc.SetNetworkMap(s.lb.selfNode, nil)
+	mc.SetNetworkMap(s.lb.selfNode, peers)
+	if rebuilds.n.Load() == startRebuilds {
+		t.Error("the rebuild wasn't counted; did magicsock's log message change?")
+	}
+	if diff := cmp.Diff(debugPage(), got); diff != "" {
+		t.Errorf("magicsock differs from a full rebuild (-rebuilt +got):\n%s", diff)
+	}
+}
+
+// TestClientsConcurrently checks, for the race detector and for deadlocks,
+// that clients can come, go, restart, and go idle all at once, while others
+// read the server's state, and that the state is consistent afterwards.
+// Then it closes the server while that goes on.
+func TestClientsConcurrently(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testClientsConcurrently)
+}
+
+func testClientsConcurrently(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var rebuilds magicsockRebuilds
+	s.Logf = rebuilds.wrap(logger.Discard)
+	s.AllowClient = func(key.NodePublic) bool {
+		time.Sleep(time.Millisecond) // let others in while the server waits
+		return true
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	time.Sleep(time.Minute) // let its endpoints settle
+
+	keys := make([]key.NodePublic, 16) // few, so that goroutines collide on them
+	discos := make([]key.DiscoPublic, len(keys))
+	for i := range keys {
+		keys[i], discos[i] = key.NewNode().Public(), key.NewDisco().Public()
+	}
+	storm := func(steps int) *sync.WaitGroup {
+		var wg sync.WaitGroup
+		for g := range uint64(8) {
+			wg.Go(func() {
+				rng := rand.New(rand.NewPCG(g, 0))
+				for range steps {
+					i := rng.IntN(len(keys))
+					switch n := rng.IntN(20); {
+					case n < 9:
+						s.lb.onMeow(keys[i], discos[i], meowInstanceID{byte(rng.IntN(2))})
+					case n < 13:
+						s.DisconnectClient(keys[i])
+					case n < 15:
+						s.lb.onDERPRecv(1, keys[i], []byte("not a meow"))
+					case n < 16:
+						s.lb.sweepIdleClients(time.Now().Add(clientIdleTimeout))
+					case n < 17:
+						s.Status()
+					case n < 18:
+						s.lb.advertiseEndpoints(key.NodePublic{})
+					case n < 19:
+						s.lb.peerForIP(tcAddrForKey(keys[i]))
+					default:
+						time.Sleep(time.Millisecond)
+					}
+				}
+			})
+		}
+		return &wg
+	}
+
+	for range 5 {
+		storm(100).Wait()
+		time.Sleep(time.Second) // for the clients being taken back
+		synctest.Wait()
+		rebuilds.checkPeersForTest(t, s)
+	}
+
+	wg := storm(200)
+	time.Sleep(5 * time.Millisecond)
+	s.Close()
+	wg.Wait()
 }
 
 // TestCallMeMaybeOnlyToMeowingClient checks that when a client meows,
