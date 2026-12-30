@@ -2154,6 +2154,27 @@ func tcAddrForKey(k key.NodePublic) netip.Addr {
 // the peer's FIN if our final ACK is lost.
 const tcpTimeWaitTimeout = 5 * time.Second
 
+// tcpMaxRTO caps the exponential backoff of a TCP connection's
+// retransmission timer, replacing gVisor's 120 second default.
+//
+// A connection that has data in flight when an outage starts stays
+// silent after it ends until this timer fires, however soon the tunnel
+// is back, and gVisor offers no way to fire it early.
+//
+// RFC 6298 wants a cap of at least 60 seconds, so that timeouts keep
+// easing congestion. A timeout still cuts the connection to one segment
+// in flight, so a stalled connection sends one segment per tcpMaxRTO, to
+// a single peer. Don't lower the cap much further, though: on a path whose
+// buffers push the round-trip time above it, every timeout is spurious
+// and throughput collapses.
+const tcpMaxRTO = 10 * time.Second
+
+// tcpMaxRetries is how many times a TCP segment is retransmitted before
+// its connection fails, replacing gVisor's default of 15. With tcpMaxRTO,
+// it keeps the time to give up on a dead peer at about 15 minutes, as with
+// gVisor's defaults: 6 timeouts from 200 ms to 6.4 s, then 91 of 10 s.
+const tcpMaxRetries = 96
+
 func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
 	ns, err := netstack.Create(logf,
 		sys.Tun.Get(),
@@ -2170,6 +2191,16 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
 	if err := ns.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
 		ns.Close()
 		return nil, fmt.Errorf("setting TCP TIME-WAIT timeout: %v", err)
+	}
+	maxRTO := tcpip.TCPMaxRTOOption(tcpMaxRTO)
+	if err := ns.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); err != nil {
+		ns.Close()
+		return nil, fmt.Errorf("setting TCP maximum retransmission timeout: %v", err)
+	}
+	maxRetries := tcpip.TCPMaxRetriesOption(tcpMaxRetries)
+	if err := ns.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRetries); err != nil {
+		ns.Close()
+		return nil, fmt.Errorf("setting TCP maximum retries: %v", err)
 	}
 	return ns, nil
 }
