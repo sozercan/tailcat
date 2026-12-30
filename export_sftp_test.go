@@ -5,7 +5,18 @@
 
 package tailcat
 
-import "io"
+import (
+	"io"
+	"os"
+
+	"github.com/pkg/sftp"
+)
+
+const MaxListReplyForTest = maxListReply
+
+// ListerForTest returns the lister that the file service uses for a
+// directory with the given entries.
+func ListerForTest(fis []os.FileInfo) sftp.ListerAt { return listerAt(fis) }
 
 // ServeRootedSFTPForTest serves one rooted SFTP session on rwc, so
 // tests can drive the handlers with an SFTP client over a pipe
