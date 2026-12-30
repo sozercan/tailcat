@@ -9,13 +9,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
+	"github.com/tailscale/tailcat"
+	gossh "golang.org/x/crypto/ssh"
+	"tailscale.com/types/logger"
 )
 
 // runSFTPBatch runs the system sftp against addr with the given batch
@@ -121,5 +130,85 @@ func TestServeFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(serveDir, "put-should-fail.txt")); err == nil {
 		t.Error("put-should-fail.txt exists in the served directory")
+	}
+}
+
+// TestListLargeDirectory checks that the server sends a large directory in
+// few replies. Clients ask for one reply at a time, so each costs them a
+// network round trip.
+func TestListLargeDirectory(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+
+	const files = 1000
+	serveDir := t.TempDir()
+	for i := range files {
+		if err := os.WriteFile(filepath.Join(serveDir, fmt.Sprintf("file%04d", i)), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, addr, _ := e.startServer("serve", "--files="+serveDir)
+
+	cl := &tailcat.Client{
+		Server:     tailcat.Addr(addr),
+		DERPMapURL: e.derpMapURL,
+		Logf:       logger.Discard,
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	conn, err := cl.DialTCPPort(ctx, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	sshConn, chans, reqs, err := gossh.NewClientConn(conn, "server", &gossh.ClientConfig{
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := gossh.NewClient(sshConn, chans, reqs)
+	defer sc.Close()
+	sess, err := sc.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestSubsystem("sftp"); err != nil {
+		t.Fatal(err)
+	}
+	var replies bytes.Buffer
+	sf, err := sftp.NewClientPipe(io.TeeReader(stdout, &replies), stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fis, err := sf.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fis) != files {
+		t.Errorf("listed %d files, want %d", len(fis), files)
+	}
+	sf.Close()
+	sf.Wait()
+
+	const fxpName = 104 // SSH_FXP_NAME
+	names := 0
+	for b := replies.Bytes(); len(b) > 0; b = b[4+binary.BigEndian.Uint32(b):] {
+		if b[4] == fxpName {
+			names++
+		}
+	}
+	// At pkg/sftp's default of 100 files per reply, it takes 10.
+	if names > 4 {
+		t.Errorf("server sent %d files in %d replies, want at most 4", files, names)
 	}
 }

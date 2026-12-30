@@ -6,16 +6,20 @@
 package tailcat_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/tailscale/tailcat"
@@ -399,5 +403,111 @@ func TestSFTPSetstatTruncatedAttrs(t *testing.T) {
 	}
 	if code := binary.BigEndian.Uint32(p[5:]); code != fxBadMessage {
 		t.Errorf("status code = %d, want %d (BAD_MESSAGE)", code, fxBadMessage)
+	}
+}
+
+// wideFileInfo is an os.FileInfo whose every attribute takes as much room
+// as it can in a directory listing.
+type wideFileInfo string
+
+func (fi wideFileInfo) Name() string      { return string(fi) }
+func (fi wideFileInfo) Size() int64       { return math.MinInt64 }
+func (fi wideFileInfo) Mode() os.FileMode { return 0777 }
+func (fi wideFileInfo) ModTime() time.Time {
+	return time.Date(-292277022000, 12, 31, 0, 0, 0, 0, time.UTC)
+}
+func (fi wideFileInfo) IsDir() bool { return false }
+func (fi wideFileInfo) Sys() any    { return nil }
+func (fi wideFileInfo) Uid() uint32 { return math.MaxUint32 }
+func (fi wideFileInfo) Gid() uint32 { return math.MaxUint32 }
+
+// listOnly serves a listing of the same entries for every directory.
+type listOnly []os.FileInfo
+
+func (l listOnly) Filelist(*sftp.Request) (sftp.ListerAt, error) {
+	return tailcat.ListerForTest(l), nil
+}
+
+// TestSFTPListReplySize checks that however many entries pkg/sftp allows in
+// a directory listing reply, and however long their names, no reply is so
+// big that clients reject it, and no entry is lost between replies.
+func TestSFTPListReplySize(t *testing.T) {
+	defer func(old int64) { sftp.MaxFilelist = old }(sftp.MaxFilelist)
+	sftp.MaxFilelist = 10_000
+
+	tests := []struct {
+		name  string
+		entry string // the longest entry name; others are shorter if mixed
+		mixed bool
+	}{
+		{name: "short", entry: "x"},
+		{name: "255-bytes", entry: strings.Repeat("x", 255)},
+		{name: "255-bytes-multibyte", entry: strings.Repeat("\u20ac", 85)},
+		// NTFS allows 255 UTF-16 units, each up to 3 bytes in UTF-8.
+		{name: "765-bytes-multibyte", entry: strings.Repeat("\u20ac", 255)},
+		{name: "mixed", entry: strings.Repeat("\u20ac", 255), mixed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var want []string
+			var fis listOnly
+			for i := range 2000 {
+				name := tt.entry
+				if tt.mixed {
+					name = name[:3*(1+i%255)]
+				}
+				want = append(want, name)
+				fis = append(fis, wideFileInfo(name))
+			}
+
+			srvConn, cliConn := net.Pipe()
+			srv := sftp.NewRequestServer(srvConn, sftp.Handlers{FileList: fis})
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				srv.Serve()
+			}()
+			var replies bytes.Buffer
+			c, err := sftp.NewClientPipe(io.TeeReader(cliConn, &replies), cliConn)
+			if err != nil {
+				t.Fatalf("NewClientPipe: %v", err)
+			}
+			got, err := c.ReadDir("/")
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			c.Close()
+			c.Wait()
+			<-served
+
+			if len(got) != len(want) {
+				t.Fatalf("got %d entries, want %d", len(got), len(want))
+			}
+			for i, fi := range got {
+				if fi.Name() != want[i] {
+					t.Fatalf("entry %d is %q, want %q", i, fi.Name(), want[i])
+				}
+			}
+
+			const fxpName = 104 // SSH_FXP_NAME
+			biggest := 0
+			for b := replies.Bytes(); len(b) > 0; {
+				size := 4 + int(binary.BigEndian.Uint32(b))
+				if b[4] == fxpName {
+					// A link count is padded to 4 columns but can take
+					// 20, and only a syscall.Stat_t can provide one.
+					entries := int(binary.BigEndian.Uint32(b[9:]))
+					biggest = max(biggest, size+16*entries)
+				}
+				b = b[size:]
+			}
+			t.Logf("biggest reply: %d bytes", biggest)
+			if biggest > tailcat.MaxListReplyForTest {
+				t.Errorf("biggest reply is %d bytes, want at most %d", biggest, tailcat.MaxListReplyForTest)
+			}
+			if biggest < tailcat.MaxListReplyForTest*3/4 {
+				t.Errorf("biggest reply is %d bytes, which leaves much of the allowed %d unused", biggest, tailcat.MaxListReplyForTest)
+			}
+		})
 	}
 }

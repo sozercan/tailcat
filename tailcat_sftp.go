@@ -394,14 +394,42 @@ func (h *rootedFiles) stat(p string, statf func(string) (os.FileInfo, error)) (o
 	return fi, nil
 }
 
+const (
+	// maxListReply bounds the encoded size of one directory listing reply.
+	// Clients drop the connection on a reply over their own limit: 256 KiB
+	// for OpenSSH and pkg/sftp, 128 KiB for sshfs, and 80,000 bytes for
+	// libssh2 before 1.9. OpenSSH's server sends up to 100 entries per
+	// reply, which is also about 64 KiB if all names are 255 bytes long.
+	maxListReply = 64 << 10
+
+	// listReplyHeader is the size of a reply without its entries: the
+	// packet's length and type, the request ID, and the entry count.
+	listReplyHeader = 4 + 1 + 4 + 4
+
+	// listEntryOverhead is the most an entry takes besides its name, which
+	// is sent twice, alone and at the end of an "ls -l" style line: two
+	// string lengths, 32 bytes of attributes, and the line's other columns
+	// at their widest.
+	listEntryOverhead = 2*4 + 32 + 104
+)
+
 // listerAt adapts a []os.FileInfo to [sftp.ListerAt].
 type listerAt []os.FileInfo
 
+// ListAt fills dst, whose length is [sftp.MaxFilelist] for a directory
+// listing, with as many entries as fit in a reply of maxListReply bytes.
 func (l listerAt) ListAt(dst []os.FileInfo, off int64) (int, error) {
 	if off >= int64(len(l)) {
 		return 0, io.EOF
 	}
 	n := copy(dst, l[off:])
+	size := listReplyHeader
+	for i, fi := range dst[:n] {
+		size += listEntryOverhead + 2*len(fi.Name())
+		if size > maxListReply && i > 0 {
+			return i, nil
+		}
+	}
 	if n < len(dst) {
 		return n, io.EOF
 	}
