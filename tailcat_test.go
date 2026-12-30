@@ -2607,6 +2607,7 @@ func testClientsConcurrently(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	s.Close()
 	wg.Wait()
+	time.Sleep(time.Second) // for the clients still waiting on AllowClient
 }
 
 // TestCallMeMaybeOnlyToMeowingClient checks that when a client meows,
