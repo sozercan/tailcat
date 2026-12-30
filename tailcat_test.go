@@ -2172,6 +2172,37 @@ func (s *Server) clientStatesForTest(k key.NodePublic) (connected, dormant bool)
 	return connected, dormant
 }
 
+// TestServerConnectsToDERPWithoutSTUN checks that a server connects to its
+// DERP region right away, without first waiting for a netcheck, which
+// takes seconds to give up where UDP is blocked.
+func TestServerConnectsToDERPWithoutSTUN(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testServerConnectsToDERPWithoutSTUN)
+}
+
+func testServerConnectsToDERPWithoutSTUN(t *testing.T) {
+	mn := newMemNetForTest(t)
+	// Send STUN requests to a socket that never answers, as if a
+	// firewall dropped them.
+	silent, err := mn.nw.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	mn.region.Nodes[0].STUNPort = silent.LocalAddr().(*net.UDPAddr).Port
+
+	s := mn.newServer(t, "server")
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	// Wait returns once everything is blocked, without advancing the
+	// bubble's fake clock, so the netcheck is still waiting for STUN.
+	synctest.Wait()
+	if s.lb.sys.HealthTracker.Get().GetDERPRegionReceivedTime(mn.region.RegionID).IsZero() {
+		t.Error("server isn't connected to its DERP region while its netcheck waits for STUN")
+	}
+}
+
 // TestIdleClientsSetAside checks that the server sets aside clients
 // with no connections, that it takes one back when it dials again
 // (without a new meow, which a client sends only once), unless
