@@ -2171,6 +2171,7 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
 		ns.Close()
 		return nil, fmt.Errorf("setting TCP TIME-WAIT timeout: %v", err)
 	}
+	clampSendMSS(sys.Tun.Get())
 	return ns, nil
 }
 
