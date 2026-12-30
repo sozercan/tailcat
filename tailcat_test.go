@@ -2021,6 +2021,145 @@ func TestFetchDERPMapMemoryCache(t *testing.T) {
 	}
 }
 
+// roundTripFunc is an [http.RoundTripper] implemented by a func.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+var derpMapSchemes atomic.Int32 // number of URL schemes made by derpMapURLForTest
+
+// derpMapURLForTest returns a URL that [http.DefaultClient] fetches by
+// calling rt, with no network I/O, so that it works in a [synctest]
+// bubble.
+func derpMapURLForTest(rt roundTripFunc) string {
+	scheme := fmt.Sprintf("derpmaptest%d", derpMapSchemes.Add(1))
+	http.DefaultTransport.(*http.Transport).RegisterProtocol(scheme, rt)
+	return scheme + "://map/"
+}
+
+// TestStaleDERPMap checks how long [ConnInfo.Expand] and [FetchDERPMap]
+// wait for a slow or broken map server when they have an old cached map,
+// which map they then use, and that the server's answer reaches the
+// cache even after they returned.
+func TestStaleDERPMap(t *testing.T) {
+	const (
+		oldMap = `{"Regions":{"1":{"RegionID":1,"RegionName":"old"}}}`
+		newMap = `{"Regions":{"1":{"RegionID":1,"RegionName":"new"},"2":{"RegionID":2,"RegionName":"new"}}}`
+		never  = time.Hour
+		day    = 24 * time.Hour
+	)
+	tests := []struct {
+		name     string
+		age      time.Duration        // of the cached map; 0 means none
+		regionID tailcfg.DERPRegionID // to expand, or 0 to use FetchDERPMap
+		delay    time.Duration        // before the server answers
+		status   int                  // of the answer; 0 means a connection error
+		body     string
+		cancel   time.Duration // when the caller gives up; 0 means never
+
+		want       string // region name, or "" for an error
+		wantAfter  time.Duration
+		wantCached string // once the fetch is done
+	}{
+		{name: "fresh", age: time.Minute, regionID: 1, delay: never, want: "old", wantAfter: 0, wantCached: oldMap},
+		{name: "fast", age: 2 * time.Hour, regionID: 1, delay: 300 * time.Millisecond, status: 200, body: newMap, want: "new", wantAfter: 300 * time.Millisecond, wantCached: newMap},
+		{name: "not_modified", age: 2 * time.Hour, regionID: 1, delay: 300 * time.Millisecond, status: 304, want: "old", wantAfter: 300 * time.Millisecond, wantCached: oldMap},
+		{name: "slow", age: 2 * time.Hour, regionID: 1, delay: 2 * time.Second, status: 200, body: newMap, want: "old", wantAfter: derpMapStaleGrace, wantCached: newMap},
+		{name: "hung", age: 2 * time.Hour, regionID: 1, delay: never, want: "old", wantAfter: derpMapStaleGrace, wantCached: oldMap},
+		{name: "refused", age: 2 * time.Hour, regionID: 1, want: "old", wantAfter: 0, wantCached: oldMap},
+		{name: "error_status", age: 2 * time.Hour, regionID: 1, status: 500, body: newMap, want: "old", wantAfter: 0, wantCached: oldMap},
+		{name: "invalid_json", age: 2 * time.Hour, regionID: 1, status: 200, body: "<html>", want: "old", wantAfter: 0, wantCached: oldMap},
+		{name: "canceled", age: 2 * time.Hour, regionID: 1, delay: 300 * time.Millisecond, status: 200, body: newMap, cancel: 100 * time.Millisecond, want: "old", wantAfter: 100 * time.Millisecond, wantCached: newMap},
+
+		// These need the server's answer, so they wait for it.
+		{name: "no_cached_map", regionID: 1, delay: 2 * time.Second, status: 200, body: newMap, want: "new", wantAfter: 2 * time.Second, wantCached: newMap},
+		{name: "no_cached_map_hung", regionID: 1, delay: never, want: "", wantAfter: derpMapFetchTimeout},
+		{name: "new_region", age: 2 * time.Hour, regionID: 2, delay: 2 * time.Second, status: 200, body: newMap, want: "new", wantAfter: 2 * time.Second, wantCached: newMap},
+		{name: "new_region_hung", age: 2 * time.Hour, regionID: 2, delay: never, want: "", wantAfter: derpMapFetchTimeout, wantCached: oldMap},
+		{name: "very_old", age: 8 * day, regionID: 1, delay: 2 * time.Second, status: 200, body: newMap, want: "new", wantAfter: 2 * time.Second, wantCached: newMap},
+		{name: "very_old_hung", age: 8 * day, regionID: 1, delay: never, want: "old", wantAfter: derpMapFetchTimeout, wantCached: oldMap},
+		{name: "whole_map", age: 2 * time.Hour, regionID: 0, delay: 2 * time.Second, status: 200, body: newMap, want: "new", wantAfter: 2 * time.Second, wantCached: newMap},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := derpMapURLForTest(func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-time.After(tt.delay):
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					if tt.status == 0 {
+						return nil, errors.New("connection refused")
+					}
+					return &http.Response{StatusCode: tt.status, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
+				})
+				cache := new(memDERPMapCache)
+				if tt.age != 0 {
+					cache.Put(u, []byte(oldMap), "etag")
+					time.Sleep(tt.age)
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancel != 0 {
+					time.AfterFunc(tt.cancel, cancel)
+				}
+				t0 := time.Now()
+				var got string
+				var err error
+				if tt.regionID == 0 {
+					var dm *tailcfg.DERPMap
+					if dm, err = FetchDERPMap(ctx, DERPMapURL(u), cache); err == nil {
+						got = dm.Regions[1].RegionName
+					}
+				} else {
+					ci := &ConnInfo{RegionID: tt.regionID}
+					if err = ci.Expand(ctx, DERPMapURL(u), cache); err == nil {
+						got = ci.Region[0].RegionName
+					}
+				}
+				cancel() // as callers do; the fetch must go on
+				if got != tt.want {
+					t.Errorf("got region %q, %v; want %q", got, err, tt.want)
+				}
+				if d := time.Since(t0); d != tt.wantAfter {
+					t.Errorf("took %v; want %v", d, tt.wantAfter)
+				}
+
+				time.Sleep(derpMapFetchTimeout)
+				if data, _, _, _ := cache.Get(u); string(data) != tt.wantCached {
+					t.Errorf("cached map = %s; want %s", data, tt.wantCached)
+				}
+			})
+		})
+	}
+}
+
+// TestDERPMapHasRegion checks which cached maps can stand in for the
+// server's when it's slow.
+func TestDERPMapHasRegion(t *testing.T) {
+	const good, null, empty = `{"Regions":{"1":{"RegionID":1}}}`, `{"Regions":{"1":null}}`, `{}`
+	for _, tt := range []struct {
+		dm       string
+		regionID tailcfg.DERPRegionID
+		want     bool
+	}{
+		{good, 1, true},
+		{good, 2, false},
+		{good, -1, true},
+		{good, 0, false},
+		{null, 1, false},
+		{null, -1, false},
+		{empty, 1, false},
+		{empty, -1, false},
+	} {
+		if got := derpMapHasRegion(decodeDERPMap([]byte(tt.dm)), tt.regionID); got != tt.want {
+			t.Errorf("derpMapHasRegion(%s, %d) = %v; want %v", tt.dm, tt.regionID, got, tt.want)
+		}
+	}
+}
+
 // TestParseAddrNullInArrays checks that ParseAddr rejects addresses whose
 // region or node arrays contain a CBOR null. Those decode to nil pointers, and
 // before this was checked they panicked when dereferenced. Addrs come from

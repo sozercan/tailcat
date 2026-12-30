@@ -122,6 +122,17 @@ type DERPMapURL string
 // network traffic, an older one is revalidated with If-None-Match
 // (the ETag is opaque to us), and a stored map of any age is used as
 // a fallback if the fetch fails or times out.
+//
+// [ConnInfo.Expand], and so [Client] and [Server], wait only half a
+// second for that revalidation if the stored map is younger than a week
+// and has the region they need. After that they use the stored map,
+// while the fetch continues in the background for up to 10 seconds in
+// total and stores its result for next time. In all other cases, and
+// always in [FetchDERPMap], whose caller might look for anything in the
+// map, the wait is up to 10 seconds.
+//
+// Implementations must be safe for concurrent use, and Put may be
+// called after the call that was given the cache has returned.
 type DERPMapCache interface {
 	// Get returns the previously stored DERP map response for url:
 	// its raw JSON, the server's ETag (or ""), and when it was
@@ -137,6 +148,21 @@ type DERPMapCache interface {
 // derpMapCacheMaxAge is how old a cached DERP map may be and still be
 // used without revalidating with the server.
 const derpMapCacheMaxAge = time.Hour
+
+// derpMapFetchTimeout is how long a DERP map fetch may take.
+const derpMapFetchTimeout = 10 * time.Second
+
+// derpMapStaleGrace is how long to wait for a cached DERP map to be
+// revalidated before using it anyway. A fetch takes about four round
+// trips to the map server (DNS, TCP, TLS, HTTP), so this is enough for
+// a working server up to about 125 ms away.
+const derpMapStaleGrace = 500 * time.Millisecond
+
+// derpMapStaleMaxAge is how old a cached DERP map may be and still be
+// used after only derpMapStaleGrace. It matters if the background
+// fetches never get to finish, such as when each process using an
+// on-disk cache exits before a slow map server answers.
+const derpMapStaleMaxAge = 7 * 24 * time.Hour
 
 // ExpandForServer is an option for [ConnInfo.Expand] that marks the
 // DERP map fetch as being on behalf of a tailcat server (which will
@@ -1347,7 +1373,7 @@ func FetchDERPMap(ctx context.Context, opts ...any) (*tailcfg.DERPMap, error) {
 			return nil, fmt.Errorf("unknown FetchDERPMap option type %T", opt)
 		}
 	}
-	return fetchDERPMap(ctx, fetchURL, mode, cache)
+	return fetchDERPMap(ctx, fetchURL, mode, 0, cache)
 }
 
 // memDERPMapCache is a process-wide in-memory [DERPMapCache], the
@@ -1379,34 +1405,88 @@ func (c *memDERPMapCache) Put(url string, data []byte, etag string) error {
 	return nil
 }
 
-// fetchDERPMap fetches and decodes the JSON DERP map from fetchURL,
+// fetchDERPMap returns the JSON DERP map from fetchURL, decoded,
 // sending mode ("client" or "server") as the Tailcat-Mode hint
 // header. If cache is nil, a process-wide in-memory cache is used;
 // either way, it's used per the freshness policy documented on
 // [DERPMapCache].
 //
+// The regionID is the region the caller needs from the map, or -1 if
+// any will do, or 0 if the caller wants the map itself.
+//
 // TODO: do a fresh fetch (ignoring cache freshness) if we ever fail
 // to connect to any DERP region afterwards, e.g. if the cached map is
 // so stale that no region answers or the region an address references no
 // longer exists. For now staleness is only bounded by the max age.
-func fetchDERPMap(ctx context.Context, fetchURL, mode string, cache DERPMapCache) (*tailcfg.DERPMap, error) {
+func fetchDERPMap(ctx context.Context, fetchURL, mode string, regionID tailcfg.DERPRegionID, cache DERPMapCache) (*tailcfg.DERPMap, error) {
 	if cache == nil {
 		cache = defaultDERPMapCache
 	}
 	var cachedData []byte
 	var cachedETag string
+	var usable *tailcfg.DERPMap // stale, but good enough if the server is slow
 	if data, etag, storedAt, ok := cache.Get(fetchURL); ok {
 		if dm := decodeDERPMap(data); dm != nil {
-			if time.Since(storedAt) < derpMapCacheMaxAge {
+			age := time.Since(storedAt)
+			if age < derpMapCacheMaxAge {
 				return dm, nil
 			}
 			cachedData, cachedETag = data, etag
+			if age < derpMapStaleMaxAge && derpMapHasRegion(dm, regionID) {
+				usable = dm
+			}
 		}
 	}
+	if usable == nil {
+		return refreshDERPMap(ctx, fetchURL, mode, cache, cachedData, cachedETag)
+	}
 
+	type result struct {
+		dm  *tailcfg.DERPMap
+		err error
+	}
+	resc := make(chan result, 1)
+	// Callers cancel ctx once they have their map, but the cache still
+	// needs the new one.
+	refreshCtx := context.WithoutCancel(ctx)
+	go func() {
+		dm, err := refreshDERPMap(refreshCtx, fetchURL, mode, cache, cachedData, cachedETag)
+		resc <- result{dm, err}
+	}()
+	graceCtx, cancel := context.WithTimeout(ctx, derpMapStaleGrace)
+	defer cancel()
+	select {
+	case res := <-resc:
+		return res.dm, res.err
+	case <-graceCtx.Done():
+		return usable, nil
+	}
+}
+
+// derpMapHasRegion reports whether dm has what a [fetchDERPMap] caller
+// asking for regionID needs.
+func derpMapHasRegion(dm *tailcfg.DERPMap, regionID tailcfg.DERPRegionID) bool {
+	switch regionID {
+	case 0:
+		return false // the caller might look for anything
+	case -1:
+		for _, r := range dm.Regions {
+			if r != nil {
+				return true
+			}
+		}
+		return false
+	}
+	return dm.Regions[regionID] != nil
+}
+
+// refreshDERPMap fetches the DERP map from fetchURL and stores it in
+// cache. The cachedData and cachedETag are the stale cache entry, if
+// any, which it revalidates, and returns if the fetch fails.
+func refreshDERPMap(ctx context.Context, fetchURL, mode string, cache DERPMapCache, cachedData []byte, cachedETag string) (*tailcfg.DERPMap, error) {
 	// The timeout matters most when we hold a stale copy: better to
 	// serve that than to hang on a slow or unreachable map server.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, derpMapFetchTimeout)
 	defer cancel()
 
 	staleOr := func(err error) (*tailcfg.DERPMap, error) {
@@ -1515,7 +1595,7 @@ func (ci *ConnInfo) Expand(ctx context.Context, opts ...any) error {
 	if dm == nil {
 		dmSrc = fetchURL
 		var err error
-		dm, err = fetchDERPMap(ctx, fetchURL, mode, cache)
+		dm, err = fetchDERPMap(ctx, fetchURL, mode, ci.RegionID, cache)
 		if err != nil {
 			return fmt.Errorf("fetching DERPMap for region %v: %w", ci.RegionID, err)
 		}
