@@ -747,10 +747,14 @@ func (s *Server) startLocked(ctx context.Context) error {
 				// A client set aside by sweepIdleClients is
 				// sending again. Take it back as if it had
 				// meowed, which also asks AllowClient again.
-				// This packet is dropped, but WireGuard
-				// retransmits.
 				lb.logf("taking back idle client %v", src.ShortString())
-				go lb.onMeow(src, dc.disco, dc.inst)
+				if lb.allowClient == nil {
+					// Nothing blocks, so do it now and let
+					// magicsock have this packet, which is
+					// usually a WireGuard handshake.
+					return !lb.onMeow(src, dc.disco, dc.inst)
+				}
+				go lb.wakeDormant(src, dc)
 				return true
 			}
 			return false
@@ -2102,6 +2106,35 @@ func (b *locoBackend) takeDormant(k key.NodePublic) (_ dormantClient, ok bool) {
 		delete(b.dormant, k)
 	}
 	return d, ok
+}
+
+// handshakeCopyWait is how long wakeDormant waits, from a dormant
+// client's first packet, for a copy of that packet sent over UDP.
+const handshakeCopyWait = 100 * time.Millisecond
+
+// wakeDormant takes back the client k, whose kept state is d, if
+// AllowClient still admits it. AllowClient may block, so this can't run
+// in onDERPRecv, and the packet that woke the client is lost: magicsock
+// has no way to give it back later. The client would only retry its
+// WireGuard handshake after 5 s, so instead ping the client through the
+// tunnel, which makes the server start a handshake.
+//
+// The client may have sent its handshake over UDP too. If that arrived
+// just after the server started its own handshake, each side would drop
+// the other's response and both would wait out the 5 s. So first give
+// that copy time to arrive. If it completes a handshake, the ping
+// doesn't start another.
+func (b *locoBackend) wakeDormant(k key.NodePublic, d dormantClient) {
+	copyWait := time.After(handshakeCopyWait) // AllowClient's time counts too
+	if !b.onMeow(k, d.disco, d.inst) {
+		return
+	}
+	select {
+	case <-copyWait:
+	case <-b.closed:
+		return
+	}
+	b.sys.Engine.Get().Ping(tcAddrForKey(k), tailcfg.PingTSMP, 0, func(*ipnstate.PingResult) {})
 }
 
 func (b *locoBackend) Status() *ipnstate.Status {

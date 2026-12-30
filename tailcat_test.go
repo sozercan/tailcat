@@ -45,6 +45,7 @@ import (
 	"tailscale.com/tstest/integration"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/wgengine/filter"
@@ -2257,8 +2258,7 @@ func testIdleClientsSetAside(t *testing.T) {
 		t.Errorf("client with an open connection: connected=%v, dormant=%v; want connected", connected, dormant)
 	}
 
-	// A set-aside client that dials again is taken back. Its first
-	// packet is dropped, so this takes a WireGuard retransmit.
+	// A set-aside client that dials again is taken back.
 	if err := hello(back, 10*time.Second); err != nil {
 		t.Fatalf("set-aside client dialing again: %v", err)
 	}
@@ -2278,6 +2278,110 @@ func testIdleClientsSetAside(t *testing.T) {
 	// The busy client's connection still works.
 	if _, err := io.WriteString(held, "still here\n"); err != nil {
 		t.Errorf("writing to the busy client's connection: %v", err)
+	}
+}
+
+// noUDPForTest is a packet listener whose sockets send nothing, as if
+// a firewall dropped all UDP.
+type noUDPForTest struct{ nettype.PacketListener }
+
+func (n noUDPForTest) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	pc, err := n.PacketListener.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return noUDPConnForTest{pc.(udpConnForTest)}, nil
+}
+
+type udpConnForTest interface {
+	net.PacketConn
+	nettype.PacketConn
+}
+
+type noUDPConnForTest struct{ udpConnForTest }
+
+func (noUDPConnForTest) WriteTo(b []byte, _ net.Addr) (int, error) { return len(b), nil }
+
+func (noUDPConnForTest) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) {
+	return len(b), nil
+}
+
+// TestDormantClientFirstDial checks that a client the server set aside
+// can dial again without waiting out WireGuard's 5 second handshake
+// retry, with and without an AllowClient hook and with and without UDP.
+func TestDormantClientFirstDial(t *testing.T) {
+	t.Parallel()
+	allowAfter := func(d time.Duration) func(key.NodePublic) bool {
+		return func(key.NodePublic) bool {
+			time.Sleep(d)
+			return true
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		allow func(key.NodePublic) bool
+		want  time.Duration // most a dial may take, in fake time
+	}{
+		{"no-hook", nil, time.Second},
+		{"fast-hook", allowAfter(0), time.Second},
+		{"slow-hook", allowAfter(3 * time.Second), 4 * time.Second},
+	} {
+		for _, udp := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/udp=%v", tt.name, udp), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					testDormantClientFirstDial(t, tt.allow, udp, tt.want)
+				})
+			})
+		}
+	}
+}
+
+func testDormantClientFirstDial(t *testing.T, allow func(key.NodePublic) bool, udp bool, want time.Duration) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	s.AllowClient = allow
+	s.OnTCP = func(uint16) func(net.Conn) {
+		return func(c net.Conn) { c.Close() }
+	}
+	if !udp {
+		s.testNet.packetListener = noUDPForTest{s.testNet.packetListener}
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	c := mn.newClient(t, s, key.NewNode(), "client")
+	if !udp {
+		c.testNet.packetListener = noUDPForTest{c.testNet.packetListener}
+	}
+	PingForTest(t, s, c)
+
+	// Whether two handshakes cross depends on scheduling, so try a few
+	// times.
+	for range 5 {
+		time.Sleep(2 * clientIdleTimeout)
+		synctest.Wait()
+		if connected, dormant := s.clientStatesForTest(c.PublicKey()); connected || !dormant {
+			t.Fatalf("idle client: connected=%v, dormant=%v; want set aside", connected, dormant)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				conn, err := c.DialTCPPort(ctx, 80)
+				if err != nil {
+					t.Errorf("set-aside client dialing again: %v", err)
+					return
+				}
+				conn.Close()
+			})
+		}
+		wg.Wait()
+		if d := time.Since(start); d > want {
+			t.Errorf("set-aside client's dials took %v; want at most %v", d, want)
+		}
 	}
 }
 
