@@ -841,7 +841,8 @@ without the control plane.
    DERP relay. This message carries the client's node public key. The
    server receives it, adds the client to its WireGuard peer list and
    network map, reconfigures the WireGuard engine, and replies with a
-   "**Meowed**" acknowledgment.
+   "**Meowed**" acknowledgment. If the server later stops answering, such
+   as after a restart, the client sends the message again.
 
 4. **WireGuard tunnel.** With both sides configured as WireGuard peers using
    the address's pre-shared key when present, the WireGuard handshake proceeds

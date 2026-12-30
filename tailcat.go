@@ -415,6 +415,19 @@ type locoBackend struct {
 	// meowInstance is, for a client, the instance ID it sends in its
 	// meow pings.
 	meowInstance meowInstanceID
+
+	// sent is, for a client, signaled (without blocking) for each packet
+	// it sends into the tunnel; see [Client.watchServer]. It has a buffer
+	// of one.
+	sent chan struct{}
+}
+
+// noteSent signals b.sent.
+func (b *locoBackend) noteSent() {
+	select {
+	case b.sent <- struct{}{}:
+	default:
+	}
 }
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
@@ -513,8 +526,9 @@ type Server struct {
 	// key k may connect. It is consulted when a client that is not
 	// already connected announces itself. A client it rejects is
 	// silently ignored and is asked about again if it retries, which
-	// clients do about once a second while trying to connect. If nil,
-	// all clients are allowed.
+	// clients do about once a second while trying to connect, and up to
+	// every few seconds if they were connected before. If nil, all
+	// clients are allowed.
 	//
 	// It is called without any server lock held and may block, for
 	// example on a lookup in another service, and may call other
@@ -1086,9 +1100,12 @@ func tcpipStackOf(ns *netstack.Impl) *stack.Stack {
 // not reset the client's connections: they stall until they time
 // out, and the client's packets are dropped.
 //
-// Nothing stops k from connecting again, so a caller revoking a
-// client should first make [Server.AllowClient] reject it (report
-// false for the key), before disconnecting the client.
+// Nothing stops k from connecting again. A [Client] that's still
+// running even does so by itself, within seconds of sending something,
+// as it can't tell this from a restarted server; its connections then
+// continue. So a caller revoking a client must first make
+// [Server.AllowClient] reject it (report false for the key), before
+// disconnecting the client.
 func (s *Server) DisconnectClient(k key.NodePublic) bool {
 	if s.lb == nil {
 		return false // nothing is connected before Start
@@ -1638,6 +1655,7 @@ func (s *Server) PeerKey(remote net.Addr) (_ key.NodePublic, ok bool) {
 func (b *locoBackend) peerByIP(dst netip.Addr) (_ key.NodePublic, ok bool) {
 	if !b.serverPub.IsZero() {
 		// We're the client; all traffic goes to the server.
+		b.noteSent()
 		return b.serverPub, true
 	}
 	b.mu.Lock()
@@ -1997,15 +2015,22 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 // #199). Until a new direct path is confirmed, magicsock also sends
 // over DERP.
 //
-// Magicsock does this when a peer's disco key changes, but that can't
-// signal a restarted client: its disco key is derived from its node key,
-// so it's the same in every process. Instead, this briefly gives
-// magicsock a throwaway disco key for k and then the real one again.
-// Each change resets the path in place. Removing and re-adding k
-// wouldn't work, because the WireGuard peer would keep sending through
-// the removed magicsock endpoint. b.mu must be held.
+// b.mu must be held.
 func (b *locoBackend) resetClientPathLocked(k key.NodePublic) {
-	n := b.clients[k].node
+	b.resetPath(b.clients[k].node)
+}
+
+// resetPath makes magicsock stop trusting the direct UDP path it has for
+// the peer n, whose process may have been replaced by another.
+//
+// Magicsock does this when a peer's disco key changes, but that can't
+// signal a restarted peer: its disco key is derived from its node key,
+// so it's the same in every process. Instead, this briefly gives
+// magicsock a throwaway disco key for n and then the real one again.
+// Each change resets the path in place. Removing and re-adding n
+// wouldn't work, because the WireGuard peer would keep sending through
+// the removed magicsock endpoint.
+func (b *locoBackend) resetPath(n *tailcfg.Node) {
 	mc := b.sys.MagicSock.Get()
 	tmp := n.Clone()
 	tmp.DiscoKey = key.NewDisco().Public()
@@ -2041,11 +2066,12 @@ func (b *locoBackend) sweepIdleClientsLoop() {
 // Without this, the server would keep every client it ever added,
 // each with a network map entry and magicsock state, and "tailcat ssh"
 // uses a new key for every run. But the server can't tell a client
-// that's gone from one that's only quiet, and a client meows just
-// once, when it first dials. So instead of forgetting an idle client,
-// the server keeps only its keys, and onDERPRecv takes it back when it
-// sends again. A client quiet for that long has no trusted direct path
-// left, so its first packets come over DERP.
+// that's gone from one that's only quiet, and a client meows again only
+// once its packets have gone unanswered (see [Client.watchServer]). So
+// instead of forgetting an idle client, the server keeps only its keys,
+// and onDERPRecv takes it back when it sends again. A client quiet for
+// that long has no trusted direct path left, so its first packets come
+// over DERP.
 func (b *locoBackend) sweepIdleClients(now time.Time) {
 	busy := set.Set[netip.Addr]{}
 	for _, ep := range tcpipStackOf(b.ns).RegisteredEndpoints() {
@@ -2278,6 +2304,7 @@ type Client struct {
 	testNet  *testNetwork  // or nil to use the OS network; set by tests before first use
 	ci       ConnInfo      // of server
 	meowWait chan struct{} // closed on first meowed message from server
+	meowAck  chan struct{} // signaled on each meowed message from server; has a buffer of one
 
 	serverAddr netip.Addr
 
@@ -2337,6 +2364,7 @@ func (c *Client) initLocked() error {
 	lb.serverDiscoPub = ci.ServerDiscoPublic.DiscoPublic
 	lb.hybrid = ci.Hybrid
 	lb.testNet = c.testNet
+	lb.sent = make(chan struct{}, 1)
 
 	sys := &lb.sys
 	bus := eventbus.New()
@@ -2351,6 +2379,7 @@ func (c *Client) initLocked() error {
 	var store ipn.StateStore = new(mem.Store)
 	sys.Set(store)
 
+	c.meowAck = make(chan struct{}, 1)
 	meowWait := make(chan struct{})
 	onMeowed := sync.OnceFunc(func() {
 		close(meowWait)
@@ -2364,6 +2393,12 @@ func (c *Client) initLocked() error {
 		}
 		if IsMeowedPacket(pkt) {
 			go onMeowed()
+			if src == lb.serverPub {
+				select {
+				case c.meowAck <- struct{}{}:
+				default:
+				}
+			}
 			return true
 		}
 		return true // client ignores MeowPing
@@ -2511,6 +2546,7 @@ func (c *Client) ensureStarted(ctx context.Context) error {
 		return err
 	}
 	c.started = true
+	go c.watchServer()
 	return nil
 }
 
@@ -2555,11 +2591,6 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
 
 	var zero PingResult
 	t0 := time.Now()
-	mc := c.lb.sys.MagicSock.Get()
-
-	dstNode := c.ci.ServerPublic.NodePublic
-	derpRegion := c.lb.derpRegionID()
-	pkt := appendMeowInstance(EncodeMeowPing(c.lb.pub, mc.DiscoPublicKey()), c.lb.meowInstance)
 
 	// DERP delivery is best effort: the relay drops packets sent to a
 	// key that isn't connected yet, so the ping (or its ack) is lost
@@ -2569,17 +2600,7 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
 	// relay write queue drops the packet, which is just packet loss
 	// happening early. The server acks every ping, so duplicates are
 	// harmless.
-	send := func() error {
-		sent, err := mc.SendDERPPacketTo(dstNode, derpRegion, pkt)
-		if err != nil {
-			return fmt.Errorf("sending meow: %w", err)
-		}
-		if !sent {
-			return errors.New("meow not sent")
-		}
-		return nil
-	}
-	lastSendErr := send()
+	lastSendErr := c.sendMeow()
 	resend := time.NewTicker(time.Second)
 	defer resend.Stop()
 	for {
@@ -2592,9 +2613,209 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
 			}
 			return zero, ctx.Err()
 		case <-resend.C:
-			lastSendErr = send()
+			lastSendErr = c.sendMeow()
 		}
 	}
+}
+
+// sendMeow sends one meow ping to the server via DERP. The client must
+// be started.
+func (c *Client) sendMeow() error {
+	mc := c.lb.sys.MagicSock.Get()
+	pkt := appendMeowInstance(EncodeMeowPing(c.lb.pub, mc.DiscoPublicKey()), c.lb.meowInstance)
+	sent, err := mc.SendDERPPacketTo(c.lb.serverPub, c.lb.derpRegionID(), pkt)
+	if err != nil {
+		return fmt.Errorf("sending meow: %w", err)
+	}
+	if !sent {
+		return errors.New("meow not sent")
+	}
+	return nil
+}
+
+const (
+	// maxRemeowWait caps the backoff between the meows that a client
+	// repeats to a server that doesn't know it.
+	maxRemeowWait = 10 * time.Second
+
+	// remeowQuietTime is how long after the client last sent something it
+	// keeps repeating its meow. It's as long as the longest wait between
+	// two TCP retransmissions, so a client with data in flight registers
+	// before the retransmission, not because of it.
+	remeowQuietTime = 2 * time.Minute
+)
+
+// watchServer registers the client with the server again when the server
+// no longer knows it, until c is closed. A server keeps its clients only
+// in memory, so after a restart it ignores all packets from them,
+// including WireGuard handshakes, until they meow again.
+//
+// It looks into it only when the client sent two packets at least a
+// second apart and received nothing at all in the meantime. So nothing
+// happens unless the client sends: an idle client has no timer running
+// and stays quiet.
+func (c *Client) watchServer() {
+	lb := c.lb
+	for lb.awaitSend() {
+		rx := lb.serverRxBytes()
+		if !lb.pause(time.Second) {
+			return
+		}
+		if lb.serverRxBytes() != rx {
+			continue
+		}
+		// What we sent may not need an answer, like the last ACK of an
+		// exchange. Wait until we send something more.
+		select {
+		case <-lb.sent:
+		default:
+		}
+		if !lb.awaitSend() {
+			return
+		}
+		if lb.serverRxBytes() != rx {
+			lb.noteSent() // the first packet of a new exchange
+			continue
+		}
+		c.reregister(rx)
+	}
+}
+
+// reregister meows, with backoff, until the server acknowledges it, or
+// turns out to know us, or c is closed.
+//
+// Meowing to a server that knows us would be worse than useless when
+// another live process uses the same node key: the server would drop
+// that process's session for ours. So c.unknownToServer(rx) is checked
+// before each meow.
+func (c *Client) reregister(rx uint64) {
+	lb := c.lb
+	select {
+	case <-c.meowAck: // of an earlier meow
+	default:
+	}
+	lastSent := time.Now()
+	for wait := time.Second; c.unknownToServer(rx); wait = min(2*wait, maxRemeowWait) {
+		c.sendMeow() // on failure, retried like a lost packet
+		t := time.NewTimer(wait/2 + time.Duration(rand.Int63n(int64(wait))))
+		select {
+		case <-lb.closed:
+			t.Stop()
+			return
+		case <-c.meowAck:
+			t.Stop()
+			c.replaceSession()
+			return
+		case <-t.C:
+		}
+		select {
+		case <-lb.sent:
+			lastSent = time.Now()
+		default:
+			if time.Since(lastSent) >= remeowQuietTime {
+				if !lb.awaitSend() {
+					return
+				}
+				lastSent = time.Now()
+			}
+		}
+	}
+}
+
+// unknownToServer reports whether the server seems not to know us: it
+// answers no disco pings, which a server does for every client it knows,
+// and WireGuard received nothing from it, meaning that
+// [locoBackend.serverRxBytes] is still rx. It takes up to 1.5 seconds,
+// and reports false if c is closed.
+func (c *Client) unknownToServer(rx uint64) bool {
+	lb := c.lb
+	pong := make(chan struct{}, 1)
+	// Ping twice, in case a ping or its answer is lost. The random part
+	// keeps the clients of a restarted server from all registering at the
+	// same moment.
+	for _, wait := range []time.Duration{
+		500 * time.Millisecond,
+		500*time.Millisecond + time.Duration(rand.Int63n(int64(500*time.Millisecond))),
+	} {
+		lb.sys.MagicSock.Get().Ping(lb.serverNode(), new(ipnstate.PingResult), 0, func(r *ipnstate.PingResult) {
+			if r.Err != "" {
+				return
+			}
+			select {
+			case pong <- struct{}{}:
+			default:
+			}
+		})
+		t := time.NewTimer(wait)
+		select {
+		case <-pong:
+			t.Stop()
+			return false
+		case <-lb.closed:
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+		if lb.serverRxBytes() != rx {
+			return false
+		}
+	}
+	return true
+}
+
+// replaceSession starts over with a server that has registered us again.
+// It has likely restarted, so our WireGuard session and direct path lead
+// to a process that's gone. Replace them now, not when WireGuard and
+// magicsock notice, and tell the server our UDP endpoints as on the first
+// registration.
+func (c *Client) replaceSession() {
+	lb := c.lb
+	e := lb.sys.Engine.Get()
+	lb.resetPath(lb.serverNode().AsStruct())
+	e.MarkDevicePeerForHandshake(lb.serverPub)
+	// The handshake follows the next packet sent, so send one.
+	e.Ping(tcAddrForKey(lb.serverPub), tailcfg.PingTSMP, 0, func(*ipnstate.PingResult) {})
+	lb.advertiseEndpoints(key.NodePublic{})
+}
+
+// serverNode returns, for a started client, the server's node.
+func (b *locoBackend) serverNode() tailcfg.NodeView {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.nm.Peers[0]
+}
+
+// awaitSend waits for the client to send a packet into the tunnel. It
+// reports false if b was closed.
+func (b *locoBackend) awaitSend() bool {
+	select {
+	case <-b.sent:
+		return true
+	case <-b.closed:
+		return false
+	}
+}
+
+// pause waits for d. It reports false if b was closed.
+func (b *locoBackend) pause(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-b.closed:
+		return false
+	}
+}
+
+// serverRxBytes returns, for a client, how many bytes WireGuard received
+// from the server. It starts over when WireGuard drops an idle peer.
+func (b *locoBackend) serverRxBytes() uint64 {
+	p, ok := b.sys.Engine.Get().PeerByKey(b.serverPub)
+	if !ok {
+		return 0
+	}
+	return p.RxBytes()
 }
 
 // DiscoPing sends a disco ping to the server and reports how the pong
