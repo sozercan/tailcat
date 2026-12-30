@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
@@ -2512,6 +2513,9 @@ func testClientsMatchFullRebuild(t *testing.T, seed uint64) {
 
 	// Compare magicsock's endpoints and indexes, as its debug page prints
 	// them, with those it makes from scratch for the same peers.
+	if !buildfeatures.HasDebug {
+		return // built without the debug page, as releases are
+	}
 	mc := s.lb.sys.MagicSock.Get()
 	debugPage := func() string {
 		rec := httptest.NewRecorder()
@@ -2535,6 +2539,34 @@ func testClientsMatchFullRebuild(t *testing.T, seed uint64) {
 	if diff := cmp.Diff(debugPage(), got); diff != "" {
 		t.Errorf("magicsock differs from a full rebuild (-rebuilt +got):\n%s", diff)
 	}
+}
+
+// TestClientMeowsDuringStart checks that the server keeps a client whose meow
+// arrives while Start runs. Start used to replace magicsock's peers with none
+// after that, so the client couldn't be reached until another one came.
+func TestClientMeowsDuringStart(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		mn := newMemNetForTest(t)
+		s := mn.newServer(t, "server")
+		k := key.NewNode().Public()
+		meowed := false
+		var rebuilds magicsockRebuilds
+		s.Logf = rebuilds.wrap(func(format string, args ...any) {
+			// Start logs this on its own goroutine, holding no locks,
+			// before it gives magicsock the network map.
+			if strings.HasPrefix(format, "disco pub key:") {
+				meowed = s.lb.onMeow(k, key.NewDisco().Public(), meowInstanceID{1})
+			}
+		})
+		if err := s.Start(); err != nil {
+			t.Fatalf("server Start: %v", err)
+		}
+		if !meowed {
+			t.Fatal("no client meowed during Start; did its log message change?")
+		}
+		rebuilds.checkPeersForTest(t, s)
+	})
 }
 
 // TestClientsConcurrently checks, for the race detector and for deadlocks,
