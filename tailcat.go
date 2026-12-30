@@ -66,6 +66,8 @@ import (
 	"go4.org/netipx"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -2281,6 +2283,8 @@ type Client struct {
 
 	serverAddr netip.Addr
 
+	tcpPortSeq atomic.Uint32 // for dialNetstackTCP: advances once per source port tried
+
 	startMu sync.Mutex      // guards key, started, and the one-time startup work
 	key     key.NodePrivate // the effective node identity; Key or generated
 	started bool
@@ -2399,7 +2403,7 @@ func (c *Client) initLocked() error {
 		return ok
 	}
 	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
-		return ns.DialContextTCP(ctx, dst)
+		return c.dialNetstackTCP(ctx, dst)
 	}
 	dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		udpConn, err := ns.DialContextUDPWithBind(ctx, lb.addr, dst)
@@ -2409,6 +2413,10 @@ func (c *Client) initLocked() error {
 		return udpConn, nil
 	}
 	sys.Tun.Get().Start()
+
+	// Start at a random port, as a previous process with the same node key
+	// may have just used the ports at any fixed starting point.
+	c.tcpPortSeq.Store(uint32(rand.Intn(1 << 16)))
 
 	c.ci = ci
 	c.lb = lb
@@ -2689,7 +2697,42 @@ func (c *Client) DialTCP(ctx context.Context, ap netip.AddrPort) (net.Conn, erro
 		copy(a[12:], a4[:])
 		ap = netip.AddrPortFrom(netip.AddrFrom16(a), ap.Port())
 	}
-	return c.lb.ns.DialContextTCP(ctx, ap)
+	return c.dialNetstackTCP(ctx, ap)
+}
+
+// dialNetstackTCP is like c.lb.ns.DialContextTCP, but it takes source
+// ports from netstack's ephemeral range in sequence, not at random.
+//
+// While a server's netstack has a connection in TIME-WAIT, it drops a
+// SYN from the same source port (see tcpTimeWaitTimeout), stalling the
+// dial for at least the second until the SYN is retransmitted. Random
+// ports repeat after a few hundred connections; in sequence, a port
+// comes back only after the rest of the range has been used.
+func (c *Client) dialNetstackTCP(ctx context.Context, dst netip.AddrPort) (*gonet.TCPConn, error) {
+	st := tcpipStackOf(c.lb.ns)
+	proto := ipv6.ProtocolNumber
+	if dst.Addr().Is4() {
+		proto = ipv4.ProtocolNumber
+	}
+	first, last := st.PortRange()
+	numPorts := uint32(last-first) + 1
+	for range numPorts {
+		port := first + uint16(c.tcpPortSeq.Add(1)%numPorts)
+		conn, err := gonet.DialTCPWithBind(ctx, st,
+			tcpip.FullAddress{Port: port},
+			tcpip.FullAddress{
+				NIC:  1, // netstack's only NIC, which its own dials name too
+				Addr: tcpip.AddrFromSlice(dst.Addr().AsSlice()),
+				Port: dst.Port(),
+			}, proto)
+		if _, ok := err.(*net.OpError); ok || err == nil || ctx.Err() != nil {
+			return conn, err
+		}
+		// Only connecting fails with an OpError, so this was the bind: an
+		// open connection still uses the port. Skip it.
+	}
+	// Every port is in use. Let netstack report that.
+	return c.lb.ns.DialContextTCP(ctx, dst)
 }
 
 // DialUDPPort opens a connected UDP packet connection to the given port on the

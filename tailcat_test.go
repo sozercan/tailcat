@@ -2351,3 +2351,143 @@ func testCallMeMaybeOnlyToMeowingClient(t *testing.T) {
 	}
 	check("an endpoint change", all)
 }
+
+// TestClientTCPSourcePorts checks that a client doesn't reuse a TCP source
+// port until it has used the rest of the ephemeral range, whichever method
+// dials, as the server drops the SYN of a dial whose port it still has in
+// TIME-WAIT. It also checks that dials skip ports still in use and that
+// canceled dials free theirs.
+func TestClientTCPSourcePorts(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testClientTCPSourcePorts)
+}
+
+func testClientTCPSourcePorts(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	stall := make(chan struct{})
+	defer close(stall)
+	handle := func(port uint16) func(net.Conn) {
+		switch port {
+		case 80:
+			// Closing first puts the server's endpoint in TIME-WAIT.
+			return func(c net.Conn) { c.Close() }
+		case 81:
+			return func(c net.Conn) {
+				io.Copy(io.Discard, c) // hold the connection open
+				c.Close()
+			}
+		case 82:
+			<-stall // leave the SYN unanswered
+		}
+		return nil
+	}
+	s.OnTCP = handle
+	s.OnTCPForward = func(dst netip.AddrPort) func(net.Conn) { return handle(dst.Port()) }
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	c := mn.newClient(t, s, key.NewNode(), "client")
+	PingForTest(t, s, c)
+
+	// Shrink the port range so that random ports would soon repeat.
+	const numPorts = 64
+	const firstPort = 20000
+	st := tcpipStackOf(c.lb.ns)
+	if err := st.SetPortRange(firstPort, firstPort+numPorts-1); err != nil {
+		t.Fatalf("SetPortRange: %v", err)
+	}
+
+	dials := []struct {
+		name string
+		dial func(ctx context.Context, port uint16) (net.Conn, error)
+	}{
+		{"DialTCPPort", c.DialTCPPort},
+		{"Dial", func(ctx context.Context, port uint16) (net.Conn, error) {
+			return c.Dial(ctx, "tcp", netip.AddrPortFrom(s.Addr(), port).String())
+		}},
+		{"DialTCP4", func(ctx context.Context, port uint16) (net.Conn, error) {
+			return c.DialTCP(ctx, netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), port))
+		}},
+		{"DialTCP6", func(ctx context.Context, port uint16) (net.Conn, error) {
+			return c.DialTCP(ctx, netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), port))
+		}},
+	}
+	srcPort := func(conn net.Conn) int { return conn.LocalAddr().(*net.TCPAddr).Port }
+
+	held, err := c.DialTCPPort(t.Context(), 81)
+	if err != nil {
+		t.Fatalf("dialing the held connection: %v", err)
+	}
+	defer held.Close()
+	used := map[int]bool{srcPort(held): true}
+
+	// useOtherPorts makes connections until each port but held's was used once.
+	useOtherPorts := func() {
+		t.Helper()
+		for i := range numPorts - 1 {
+			d := dials[i%len(dials)]
+			t0 := time.Now()
+			conn, err := d.dial(t.Context(), 80)
+			if err != nil {
+				t.Fatalf("connection %d: %s: %v", i, d.name, err)
+			}
+			if took := time.Since(t0); took >= time.Second {
+				t.Errorf("connection %d: %s took %v", i, d.name, took)
+			}
+			p := srcPort(conn)
+			if p < firstPort || p >= firstPort+numPorts {
+				t.Errorf("connection %d: %s used source port %d, outside the ephemeral range", i, d.name, p)
+			}
+			if used[p] {
+				t.Errorf("connection %d: %s reused source port %d", i, d.name, p)
+			}
+			used[p] = true
+			io.Copy(io.Discard, conn) // wait for the server to close first
+			conn.Close()
+		}
+	}
+	useOtherPorts()
+
+	// Once both sides are done with those connections, wrap around, but
+	// not onto held's port. An exit node's side takes the longest: its
+	// netstack can't acknowledge a FIN once it no longer has the
+	// destination's address, so the client retransmits it for a while.
+	const allClosed = time.Minute
+	time.Sleep(allClosed)
+	used = map[int]bool{srcPort(held): true}
+	useOtherPorts()
+
+	// Concurrent dials that time out take every free port, then free it.
+	time.Sleep(allClosed)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range numPorts - 1 {
+		wg.Go(func() {
+			d := dials[i%len(dials)]
+			if _, err := d.dial(ctx, 82); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s with an unanswered SYN = %v; want deadline exceeded", d.name, err)
+			}
+		})
+	}
+	synctest.Wait()
+	if conn, err := c.DialTCPPort(t.Context(), 80); err == nil {
+		t.Errorf("dial with every port in use got port %d", srcPort(conn))
+		conn.Close()
+	}
+	wg.Wait()
+	used = map[int]bool{srcPort(held): true}
+	for range numPorts - 1 {
+		conn, err := c.DialTCPPort(t.Context(), 81)
+		if err != nil {
+			t.Fatalf("dial after canceled dials: %v", err)
+		}
+		defer conn.Close()
+		if p := srcPort(conn); used[p] {
+			t.Errorf("reused source port %d, which is still in use", p)
+		} else {
+			used[p] = true
+		}
+	}
+}
