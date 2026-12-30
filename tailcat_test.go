@@ -39,6 +39,8 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/packet"
+	"tailscale.com/net/tstun"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -2278,6 +2280,91 @@ func testIdleClientsSetAside(t *testing.T) {
 	// The busy client's connection still works.
 	if _, err := io.WriteString(held, "still here\n"); err != nil {
 		t.Errorf("writing to the busy client's connection: %v", err)
+	}
+}
+
+// TestTCPAfterOutage checks that TCP connections with data in flight
+// resume soon after an outage ends, whichever side is sending, and that
+// connections to a peer that stays gone still fail after about 15 minutes.
+func TestTCPAfterOutage(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testTCPAfterOutage)
+}
+
+func testTCPAfterOutage(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	accepted := make(chan net.Conn, 1)
+	s.OnTCP = func(port uint16) func(net.Conn) {
+		return func(c net.Conn) { accepted <- c }
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	c := mn.newClient(t, s, key.NewNode(), "client")
+	PingForTest(t, s, c)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cc, err := c.DialTCPPort(ctx, 80)
+	if err != nil {
+		t.Fatalf("DialTCPPort: %v", err)
+	}
+	defer cc.Close()
+	sc := <-accepted
+	defer sc.Close()
+	sides := []struct {
+		name     string
+		from, to net.Conn
+	}{
+		{"client to server", cc, sc},
+		{"server to client", sc, cc},
+	}
+
+	// An outage loses every packet out of the tunnel, on both sides.
+	var down atomic.Bool
+	for _, lb := range []*locoBackend{s.lb, c.lb} {
+		lb.sys.Tun.Get().PostFilterPacketInboundFromWireGuardAppConnector.Store(func(*packet.Parsed, *tstun.Wrapper) filter.Response {
+			if down.Load() {
+				return filter.DropSilently
+			}
+			return filter.Accept
+		})
+	}
+
+	for _, outage := range []time.Duration{30 * time.Second, 55 * time.Second, 110 * time.Second} {
+		down.Store(true)
+		for _, side := range sides {
+			if _, err := side.from.Write([]byte("x")); err != nil {
+				t.Fatalf("%s: Write: %v", side.name, err)
+			}
+		}
+		time.Sleep(outage)
+		down.Store(false)
+		healed := time.Now()
+		for _, side := range sides {
+			if _, err := io.ReadFull(side.to, make([]byte, 1)); err != nil {
+				t.Fatalf("%s: Read after a %v outage: %v", side.name, outage, err)
+			}
+			if d := time.Since(healed); d > tcpMaxRTO+time.Second {
+				t.Errorf("%s: data arrived %v after a %v outage; want at most %v", side.name, d, outage, tcpMaxRTO)
+			}
+		}
+		time.Sleep(time.Minute) // let the acknowledgments settle
+	}
+
+	down.Store(true)
+	start := time.Now()
+	for _, side := range sides {
+		if _, err := side.from.Write([]byte("x")); err != nil {
+			t.Fatalf("%s: Write: %v", side.name, err)
+		}
+	}
+	for _, side := range sides {
+		_, err := side.from.Read(make([]byte, 1))
+		if d := time.Since(start); err == nil || d < 15*time.Minute || d > 16*time.Minute {
+			t.Errorf("%s: connection to a dead peer ended after %v with error %v; want a timeout after 15 to 16 minutes", side.name, d, err)
+		}
 	}
 }
 
