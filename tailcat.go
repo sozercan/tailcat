@@ -1827,6 +1827,16 @@ func (lb *locoBackend) Start() error {
 	lb.mu.Unlock()
 
 	mc.SetNetworkMap(nm.SelfNode, nm.Peers)
+
+	// Connect to our DERP region now. Left alone, magicsock connects to
+	// a home DERP only after its first netcheck has picked one, but
+	// there's just one region to pick, and where UDP is blocked that
+	// netcheck takes over 3s, during which a server can't be reached.
+	// Netcheck still runs, to find our UDP endpoints. This comes after
+	// installing the network map because clients can meow as soon as
+	// we're connected, and adding one updates that map.
+	mc.ForceSetNearestDERP(derpRegion)
+
 	e.SetSelfNode(nm.SelfNode)
 	lb.sys.Netstack.Get().UpdateNetstackIPs(nm)
 	lb.logf("NetworkMap: %v", logger.AsJSON(nm))
