@@ -2174,7 +2174,7 @@ func (s *Server) clientStatesForTest(k key.NodePublic) (connected, dormant bool)
 
 // TestIdleClientsSetAside checks that the server sets aside clients
 // with no connections, that it takes one back when it dials again
-// (without a new meow, which a client sends only once), unless
+// (without waiting for it to meow again), unless
 // AllowClient now rejects it, and that a client with an open but
 // quiet connection is left alone.
 func TestIdleClientsSetAside(t *testing.T) {
@@ -2278,6 +2278,200 @@ func testIdleClientsSetAside(t *testing.T) {
 	// The busy client's connection still works.
 	if _, err := io.WriteString(held, "still here\n"); err != nil {
 		t.Errorf("writing to the busy client's connection: %v", err)
+	}
+}
+
+// TestServerRestart checks that a client keeps working when the server's
+// process is replaced by one with the same key, which doesn't know the
+// client: once the client sends something, it registers again, so that
+// new dials work and its old connections fail instead of hanging until
+// TCP gives up. While it has nothing to send, or the server just has
+// nothing to answer, it doesn't register again. A client that
+// AllowClient no longer admits stays out, without asking often.
+func TestServerRestart(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testServerRestart)
+}
+
+func testServerRestart(t *testing.T) {
+	mn := newMemNetForTest(t)
+	serverKey, psk := key.NewNode(), NewPresharedKey()
+	var allow KeySet
+	var meows atomic.Int32 // received by the current server
+	start := func(name string) *Server {
+		t.Helper()
+		s := mn.newServer(t, name)
+		s.Key, s.PresharedKey = serverKey, psk
+		meows.Store(0)
+		logf := s.Logf
+		s.Logf = func(format string, args ...any) {
+			if strings.HasPrefix(format, "got meow") {
+				meows.Add(1)
+			}
+			logf(format, args...)
+		}
+		s.AllowClient = allow.Contains
+		s.OnUDP = func(uint16) func(ConnPacketConn) {
+			return func(c ConnPacketConn) { io.Copy(io.Discard, c) }
+		}
+		s.OnTCP = func(uint16) func(net.Conn) {
+			return func(c net.Conn) {
+				io.Copy(c, c)
+				c.Close()
+			}
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("%s Start: %v", name, err)
+		}
+		return s
+	}
+	echo := func(conn net.Conn, timeout time.Duration) error {
+		conn.SetDeadline(time.Now().Add(timeout))
+		if _, err := io.WriteString(conn, "x"); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(conn, make([]byte, 1))
+		return err
+	}
+	dial := func(c *Client, timeout time.Duration) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		conn, err := c.DialTCPPort(ctx, 80)
+		if err == nil {
+			t.Cleanup(func() { conn.Close() })
+			err = echo(conn, timeout)
+		}
+		return conn, err
+	}
+
+	s1 := start("server1")
+	c := mn.newClient(t, s1, key.NewNode(), "client")
+	allow.Add(c.PublicKey())
+	PingForTest(t, s1, c)
+	old, err := dial(c, 10*time.Second)
+	if err != nil {
+		t.Fatalf("before the restart: %v", err)
+	}
+
+	// One-way traffic, which WireGuard acknowledges only every 10 s.
+	udp, err := c.DialUDPPort(t.Context(), 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	for range 120 {
+		udp.Write([]byte("x"))
+		time.Sleep(500 * time.Millisecond)
+	}
+	if n := meows.Load(); n != 1 {
+		t.Errorf("server got %d meows from a client it kept answering; want 1", n)
+	}
+
+	s1.Close()
+	s2 := start("server2")
+	time.Sleep(time.Hour)
+	if n := meows.Load(); n != 0 {
+		t.Errorf("idle client meowed %d times", n)
+	}
+	t0 := time.Now()
+	if _, err := dial(c, 10*time.Second); err != nil {
+		t.Fatalf("first dial after the restart: %v", err)
+	}
+	t.Logf("dialed the restarted server in %v", time.Since(t0))
+	if err := echo(old, 10*time.Second); err == nil || !strings.Contains(err.Error(), "reset") {
+		t.Errorf("connection to the old server: got error %v; want a reset", err)
+	}
+	if n := meows.Load(); n != 1 {
+		t.Errorf("client meowed %d times to register again; want 1", n)
+	}
+
+	// A server that's gone for longer.
+	s2.Close()
+	if _, err := dial(c, 5*time.Minute); err == nil {
+		t.Fatal("dialed a server that's gone")
+	}
+	s3 := start("server3")
+	if _, err := dial(c, 40*time.Second); err != nil {
+		t.Fatalf("first dial after the long outage: %v", err)
+	}
+
+	// Revoke the client. It keeps trying, but not often.
+	allow.Remove(c.PublicKey())
+	s3.DisconnectClient(c.PublicKey())
+	meows.Store(0)
+	if _, err := dial(c, 5*time.Minute); err == nil {
+		t.Fatal("revoked client dialed the server")
+	}
+	if n := meows.Load(); n < 1 || n > 5*60/5 {
+		t.Errorf("revoked client meowed %d times in 5 min", n)
+	}
+	if connected, _ := s3.clientStatesForTest(c.PublicKey()); connected {
+		t.Error("revoked client is connected")
+	}
+}
+
+// TestSharedKeyNoTakeover checks that a client whose server answers
+// another live process with the same node key doesn't register again.
+// The server knows the key, and would drop the other process's session.
+func TestSharedKeyNoTakeover(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testSharedKeyNoTakeover)
+}
+
+func testSharedKeyNoTakeover(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var meows atomic.Int32
+	logf := s.Logf
+	s.Logf = func(format string, args ...any) {
+		if strings.HasPrefix(format, "got meow") {
+			meows.Add(1)
+		}
+		logf(format, args...)
+	}
+	s.OnTCP = func(uint16) func(net.Conn) {
+		return func(c net.Conn) {
+			io.Copy(c, c)
+			c.Close()
+		}
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	k := key.NewNode()
+	var conns []net.Conn
+	for _, name := range []string{"first", "second"} {
+		c := mn.newClient(t, s, k, name)
+		PingForTest(t, s, c)
+		conn, err := c.DialTCPPort(t.Context(), 80)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer conn.Close()
+		conns = append(conns, conn)
+		// Let the first client find a direct path before the second one
+		// takes the key over.
+		for range 20 {
+			io.WriteString(conn, "x")
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	before := meows.Load()
+
+	// Now both send.
+	buf := make([]byte, 1)
+	for i := range 60 {
+		io.WriteString(conns[0], "x")
+		conns[1].SetDeadline(time.Now().Add(20 * time.Second))
+		io.WriteString(conns[1], "x")
+		if _, err := io.ReadFull(conns[1], buf); err != nil {
+			t.Fatalf("second client's connection, after %d echoes: %v", i, err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if n := meows.Load() - before; n != 0 {
+		t.Errorf("server got %d more meows; want 0", n)
 	}
 }
 
